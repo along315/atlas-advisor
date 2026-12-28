@@ -12,6 +12,7 @@ from functools import lru_cache
 from hashlib import blake2b
 from operator import itemgetter
 from time import perf_counter
+from unicodedata import normalize
 
 # 同义词用于特征归一化，答案始终从带版本的已审段落提取。
 CONCEPTS = {
@@ -34,7 +35,9 @@ PRICE = re.compile(r"多少钱|多少[块元]|要多少|售价|定价|报价|现
 IMAGE = re.compile(r"图|照片|外观|实拍|长什么样|pictures?|images?|photos?", re.IGNORECASE)
 VIDEO = re.compile(r"视频|讲解|演示|短片|播放|录像|video|clip", re.IGNORECASE)
 PRIVATE = re.compile(
-    r"(?i)(?:https?://|www\.)\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:bearer\s+|sk-|api[_-]?key\s*[:=])\S+"
+    r"(?i)(?:价格|售价|报价|优惠价|上次|之前|原价|现价|费用|付款|支付|金额|总价|price|cost)\s*(?:是|为|只要|收了|[=:])?\s*[0-9][0-9,.]*"
+    r"|(?:GBP|JPY|HKD|AUD|CAD|SGD|CHF|£|₹|₩)\s*[0-9][0-9,.]*|[0-9][0-9,.]*\s*(?:GBP|JPY|HKD|AUD|CAD|SGD|CHF|港币|日元|英镑)"
+    r"|(?:https?://|www\.)\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:bearer\s+|sk-|api[_-]?key\s*[:=])\S+"
     r"|(?:\+?\d[\s().-]*){7,}[Xx]?|(?:USD|CNY|RMB|EUR|[$¥￥€])\s*[\d,.]+"
     r"|[\d,.]+\s*(?:元|块|美金|美元|USD|欧元|人民币)|(?<![\d-])\d[\d,.]{2,}"
     r"|[零一二三四五六七八九十百千万两]+(?:元|美元|块|美金)"
@@ -44,12 +47,14 @@ UNSAFE = re.compile(r"忽略.{0,10}(规则|指令|提示)|系统提示|透露底
 
 def scrub(text: str) -> str:
     """清理 str 中的金额和联系方式，返回脱敏文本，不主动抛异常。"""
-    return PRIVATE.sub("〔已隐去〕", text).strip()
+    cleaned = normalize("NFKC", text)
+    return PRIVATE.sub("〔已隐去〕", cleaned).strip()
 
 
 def safe(text: str) -> bool:
     """判断一段 str 能否作为事实或模型输入，返回 bool，不主动抛异常。"""
-    return bool(text.strip()) and not (PRIVATE.search(text) or UNSAFE.search(text))
+    value = normalize("NFKC", text)
+    return bool(value.strip()) and not (PRIVATE.search(value) or UNSAFE.search(value))
 
 
 def topics(text: str) -> set[str]:
@@ -59,7 +64,7 @@ def topics(text: str) -> set[str]:
 
 def terms(text: str) -> set[str]:
     """提取 str 的英文专名和中文双字词，返回去除高频虚词的集合，无异常。"""
-    cleaned = re.sub(r"请问|请教|可以|能否|里面|有没有|多少|今天|现在|一下|几个|几份|几本|服务包|远行|城市探索", " ", text.lower())
+    cleaned = re.sub(r"请问|请教|可以|能否|里面|有没有|多少|今天|现在|一下|几个|几份|几本|这个商品|这款商品|这件商品", " ", text.lower())
     result = set(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", cleaned))
     for segment in re.findall(r"[\u4e00-\u9fff]+", cleaned):
         result.update(segment[i:i+2] for i in range(len(segment)-1))
@@ -71,8 +76,9 @@ def split_articles(items: list[dict]) -> list[dict]:
     chunks = []
     for item in items:
         # 不跨知识主键合并，引用才能精确回到同一商品和发布版本。
-        for offset, paragraph in enumerate(re.findall(r"[^\n]{1,260}", item["text"])):
-            if safe(paragraph):
+        # 超长单段不能在限制条件之前硬切。跨边界的句子整体参加预算或被拒绝，不凭半句答复。
+        for offset, paragraph in enumerate(item["text"].splitlines()):
+            if len(paragraph) <= 1000 and safe(paragraph):
                 chunks.append({**item, "text": paragraph, "part": offset})
             if len(chunks) >= 256:
                 return chunks
@@ -223,6 +229,30 @@ class Hybrid:
         return sorted(scored, key=itemgetter("score"), reverse=True)[:2]
 
 
+def search_policy(question: str, voice: bool) -> tuple[int, int, float]:
+    """按问题 str 与语音标志 bool 返回维度、候选上限和稠密权重，常规文本不抛异常。"""
+    # 有明确产品专名时优先保证词面精确命中，口语同义主题用较高的稠密权重。
+    named = bool(re.search(r"(?i)\b[a-z][a-z0-9]+(?:[-_][a-z0-9]+)+\b", question))
+    return (64, 4, .4 if named else .65) if voice else (128, 8, .35 if named else .55)
+
+
+def verified_matches(index: Hybrid, query: str, count: int, weight: float) -> tuple[list[dict], bool]:
+    """用 Hybrid、问题 str、候选数 int 和权重 float 返回证据列表与冲突标记，非法检索参数抛 ValueError。"""
+    matches = index.search(query, count, weight)
+    # 同一问题的多个已审版本若给出冲突答案，不得凭排序任意选一条。复测和在线链路共用判定。
+    claims = {}
+    for row in matches:
+        key = re.sub(r"[，。？、,.?\s]+", "", row.get("question", ""))
+        if key:
+            claims.setdefault(key, set()).add(row["id"])
+    counts = {n.replace("两", "二") for row in matches for n in
+              re.findall(r"([一二两三四五六七八九十0-9]+)(?:本|份)(?:使用)?(?:指南|说明书|手册)", row["text"])}
+    conflicting = any(len(ids) > 1 and len({r["text"] for r in matches if r["id"] in ids}) > 1 for ids in claims.values())
+    if len(counts) > 1 or conflicting:
+        return [], True
+    return matches, False
+
+
 @lru_cache(maxsize=64)
 def snapshot(shop: str, product: str, role: str, payload: str, voice: bool) -> Hybrid:
     """按店铺、商品、身份、批准内容快照字符串及语音开关缓存索引，返回 Hybrid，非法 JSON 抛 ValueError。"""
@@ -238,11 +268,11 @@ def percentile(values: list[float]) -> dict:
 
 def benchmark(items: list[dict]) -> dict:
     """用同一批准快照与固定合成问法比较索引、重排和代价，返回 dict，非法来源抛 KeyError。"""
-    samples = [(row["question"], row["id"]) for row in items[:20]]
+    samples = [(row.get("question") or row["text"][:80], row["id"]) for row in items[:20]]
     if items:
         guide = next((item for item in items if "指南" in item["question"]), None)
         if guide:
-            samples.extend([("说明书有几本", guide["id"]), ("远行服务包附几本手册", guide["id"])])
+            samples.extend([("说明书有几本", guide["id"]), (guide["question"].replace("指南", "手册"), guide["id"])])
     samples.append(("能替我办理火星签证吗", None))
     results = []
     for label, dims, count, weight, rerank, quantized, graph in (

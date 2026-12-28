@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 
-from lab import Lab, ROOT, cluster
+from lab import Lab, ROOT, cluster, matches_source, replay_upload
 
 SKU = "TRAVEL-01"
 QUESTION = "远行服务包附几份使用指南?"
@@ -80,7 +80,7 @@ def test_selected_image_requires_two_reviews(media_lab: Lab) -> None:
         result = assets.post(path + "/sync", json={"version": approved["version"]}).raise_for_status().json()
         assert result["sync_status"] == "sent", result["sync_error"]
     drafts = catalog.get("/api/conversations", params={"status": "pending"}).json()["items"]
-    draft, = [row for row in drafts if row["external_id"] == asset["id"] and row["source"] == "P08"]
+    draft, = [row for row in drafts if matches_source(row["external_id"], asset["id"]) and row["source"] == "P08"]
     assert draft["published_version"] is None
     assert catalog.get("/api/knowledge/" + draft["id"]).status_code == 404
 
@@ -110,17 +110,18 @@ def test_clip_selected_bytes_and_transcript_are_delivered_once(media_lab: Lab) -
     publish = path + "/clips/" + clip["id"] + "/publish"
     receipt = clips.post(publish, files=files).raise_for_status().json()
     assert not receipt["duplicate"]
-    replay = clips.post(publish, files=files).json()
+    replay = replay_upload(clips, publish, files)
     assert replay["duplicate"] and replay["id"] == receipt["id"]
     stored = assets.get("/api/assets/" + receipt["id"]).raise_for_status().json()
     assert stored["source"] == "P09" and stored["status"] == "pending" and stored["kind"] == "video"
     assert stored["duration_sec"] == pytest.approx(size, abs=0.7) and stored["duration_sec"] < job["duration"]
     transcript = clips.post(path + "/feedback").raise_for_status().json()
-    duplicate = clips.post(path + "/feedback").json()
+    duplicate = clips.post(path + "/feedback").raise_for_status().json()
     assert duplicate["duplicate"] and duplicate["ids"] == transcript["ids"]
-    for identifier in transcript["ids"]:
+    for index, identifier in enumerate(transcript["ids"], start=1):
         row = catalog.get("/api/conversations/" + identifier).raise_for_status().json()
-        assert row["source"] == "P09" and row["status"] == "pending" and job["id"] in row["external_id"]
+        assert row["source"] == "P09" and row["status"] == "pending"
+        assert matches_source(row["external_id"], f"{job['id']}:transcript-v1-{index}")
     assert len(media_lab.evidence(9)) == 1 + len(transcript["ids"])
 
 
@@ -384,7 +385,7 @@ def test_expert_ticket_and_customer_feedback_remain_pending_until_review() -> No
         }).raise_for_status().json()
         reviewer.post(path + "/review", json={"version": reply["version"], "approve": True}).raise_for_status()
         drafts = catalog.get("/api/conversations", params={"status": "pending"}).json()["items"]
-        draft, = [row for row in drafts if row["external_id"] == ticket["id"] and row["source"] == "P06"]
+        draft, = [row for row in drafts if matches_source(row["external_id"], ticket["id"]) and row["source"] == "P06"]
         assert "星际服务台" not in ask(visitor, question)["answer"]
         catalog.post(f"/api/conversations/{draft['id']}/review", json={
             "revision": draft["revision"], "action": "approve",

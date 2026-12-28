@@ -113,7 +113,7 @@
     "/api/audit": {
       "get": {
         "summary": "Events",
-        "description": "按 Actor 店铺从 Session 分页读取审计，返回字典，越权或页码无效抛 403 或 422。",
+        "description": "按 Actor 店铺从 Session 分页读取审计，整数 limit 和 offset 限制范围，可选追踪串筛选；返回字典，越权或参数无效抛 HTTPException。",
         "operationId": "events_api_audit_get",
         "parameters": [
           {
@@ -134,6 +134,22 @@
               "type": "integer",
               "default": 0,
               "title": "Offset"
+            }
+          },
+          {
+            "name": "trace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Trace Id"
             }
           }
         ],
@@ -156,6 +172,44 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Ready",
+        "description": "接收 Request，仅返回包含 ready 布尔值的 JSONResponse，未就绪为 503，无预期异常。",
+        "operationId": "ready_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/readiness": {
+      "get": {
+        "summary": "Diagnostics",
+        "description": "按 Request 与已认证管理员 me（Actor）实时核验本店，返回字典，未登录或越权由依赖抛 HTTPException。",
+        "operationId": "diagnostics_api_admin_readiness_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Diagnostics Api Admin Readiness Get"
                 }
               }
             }
@@ -699,7 +753,7 @@
     "/api/feedback": {
       "get": {
         "summary": "Opinions",
-        "description": "按会话和管理身份读取本店反馈字典，数据库异常向上传递。",
+        "description": "按 Session 和管理身份 Actor 返回本店反馈字典，数据库异常向上传递。",
         "operationId": "opinions_api_feedback_get",
         "responses": {
           "200": {
@@ -762,7 +816,7 @@
     "/api/prompts": {
       "get": {
         "summary": "Prompts",
-        "description": "以事务与管理身份读取最近提示版本字典，数据库失败向上传递。",
+        "description": "以 Session 与管理身份 Actor 返回最近提示版本字典，数据库失败向上传递。",
         "operationId": "prompts_api_prompts_get",
         "responses": {
           "200": {
@@ -819,10 +873,52 @@
         }
       }
     },
+    "/api/feedback/{key}/candidate": {
+      "post": {
+        "summary": "Derive Candidate",
+        "description": "按差评编号 str、Session 和提报人 Actor 将可解释的质量问题转为受控草稿，返回版本字典，越权或证据不足抛 HTTPException。",
+        "operationId": "derive_candidate_api_feedback__key__candidate_post",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Derive Candidate Api Feedback  Key  Candidate Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/prompts/{key}/test": {
       "post": {
         "summary": "Evaluate",
-        "description": "以提示号 str、事务和管理身份执行复测，返回含证据的候选，非法状态或竞争抛 HTTPException。",
+        "description": "以提示号 str、Session、管理 Actor 和可选商品号 str 复测，返回含证据的候选，非法状态或竞争抛 HTTPException。",
         "operationId": "evaluate_api_prompts__key__test_post",
         "parameters": [
           {
@@ -832,6 +928,22 @@
             "schema": {
               "type": "string",
               "title": "Key"
+            }
+          },
+          {
+            "name": "product_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Product Id"
             }
           }
         ],
@@ -914,8 +1026,14 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "default": "TRAVEL-01",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Product Id"
             }
           }
@@ -970,7 +1088,7 @@
     "/api/prompts/import/pilot": {
       "post": {
         "summary": "Import Pilot",
-        "description": "按版本请求、事务与提报人身份读取已绑定 PromptPilot 任务，只生成草稿，非匹配或超时抛 HTTPException。",
+        "description": "按 ImportVersion、Session 与提报人 Actor 读取已绑定 PromptPilot 任务，返回草稿字典，非匹配或超时抛 HTTPException。",
         "operationId": "import_pilot_api_prompts_import_pilot_post",
         "requestBody": {
           "content": {
@@ -1019,8 +1137,14 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "default": "TRAVEL-01",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Product Id"
             }
           }
@@ -1169,6 +1293,155 @@
                   "type": "object",
                   "title": "Response Offer Api Voice Offer Post"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/voice/capabilities": {
+      "get": {
+        "summary": "Settings",
+        "description": "对当前登录 Actor 返回可用语音能力字典，不显示目录或服务凭证，未登录由依赖抛 HTTPException。",
+        "operationId": "settings_api_voice_capabilities_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Settings Api Voice Capabilities Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/voice/consult": {
+      "post": {
+        "summary": "Listen",
+        "description": "用 Request、Actor、Session、请求号和授权类别 str 及可选商品会话号 str 返回咨询字典，输入超限或服务失败抛 HTTPException。",
+        "operationId": "listen_api_voice_consult_post",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "title": "Request Id"
+            }
+          },
+          {
+            "name": "consent",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "synthetic",
+                "authorized"
+              ],
+              "type": "string",
+              "title": "Consent"
+            }
+          },
+          {
+            "name": "product_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Product Id"
+            }
+          },
+          {
+            "name": "session_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Listen Api Voice Consult Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/messages/{key}/speech": {
+      "post": {
+        "summary": "Playback",
+        "description": "按消息号 str、Request、Actor 返回禁止缓存的 WAV 响应，越权、引用过期、额外输入或合成错误抛 HTTPException。",
+        "operationId": "playback_api_messages__key__speech_post",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -2024,7 +2297,10 @@
           },
           "consent": {
             "type": "string",
-            "const": "synthetic",
+            "enum": [
+              "synthetic",
+              "authorized"
+            ],
             "title": "Consent"
           },
           "request_id": {
@@ -2045,10 +2321,16 @@
             "title": "Session Id"
           },
           "product_id": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-            "title": "Product Id",
-            "default": "TRAVEL-01"
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Product Id"
           }
         },
         "additionalProperties": false,

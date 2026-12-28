@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent, type SyntheticEvent } from 'react'
 import { ArrowUpRight, CheckCircle2, FileText, MessageCirclePlus, Play, RefreshCw, ScanSearch, ThumbsDown, ThumbsUp, ZoomIn } from 'lucide-react'
-import { date, money, Modal, post, Reading, requestId, useAction, useResource, type Citation, type List, type Media, type Order, type Quote, type Turn } from './AdvisorKit'
+import { answerMode, date, money, Modal, post, Reading, useAction, useResource, type Citation, type List, type Media, type Order, type Quote, type Turn } from './AdvisorKit'
 
 /** 将媒体锚点转为分秒。参数为秒数，返回可读时间码，无异常。 */
 function timecode(seconds: number) {
@@ -55,7 +55,6 @@ type Confirmation = { status: 'reconfirm'; quote: Quote } | { status: 'confirmed
 export function Checkout({ initial, name, close, orders }: { initial: Quote; name: string; close: () => void; orders: () => void }) {
   const [quote, setQuote] = useState(initial)
   const [order, setOrder] = useState<Order>()
-  const request = useRef('')
   const action = useAction()
   const saved = useResource<List<Order>>(order ? '/api/orders' : '')
   /** 从订单列表复核落库结果。参数为意向单，返回布尔值，无异常。 */
@@ -63,10 +62,10 @@ export function Checkout({ initial, name, close, orders }: { initial: Quote; nam
   const verified = saved.data?.items.find(same)
   /** 核价与提交共用同一权威接口。无参数，返回 Promise<void>，请求失败抛出接口异常并保留原去重键。 */
   async function purchase() {
-    request.current ||= requestId()
-    const result = await post<Confirmation>('/api/orders/confirm', { quote_id: quote.id, request_id: request.current })
+    // 每个报价本身具有唯一标识。同一报价从不同标签页或刷新后确认仍用相同键，新报价必须由用户重新确认。
+    const result = await post<Confirmation>('/api/orders/confirm', { quote_id: quote.id, request_id: 'intent.' + quote.id })
     // 只有用户决定接受替代报价时才会开始新请求，不能自动接受价格变化。
-    if (result.status === 'reconfirm') { setQuote(result.quote); request.current = '' }
+    if (result.status === 'reconfirm') { setQuote(result.quote) }
     else setOrder(result.order)
   }
   /** 发起一次核价。无参数、返回值和异常。 */
@@ -108,6 +107,7 @@ export function Trace({ id, close }: { id: string; close: () => void }) {
   return <Modal title="咨询追踪" close={close}><Reading state={trace}/>{data && <>
     <dl className="kv"><dt>追踪编号</dt><dd className="mono">{id}</dd><dt>商品</dt><dd>{data.product_id}</dd>
       <dt>模型 / 提示</dt><dd>{data.model === 'none' ? '未调用' : data.model === 'unavailable' ? '不可用' : data.model} · v{data.prompt_version}</dd>
+      {data.answer_mode && <><dt>答复方式</dt><dd>{answerMode(data.answer_mode)}</dd></>}
       {typeof metrics?.model_source === 'string' && <><dt>模型来源</dt><dd>{sources[metrics.model_source] ?? metrics.model_source}</dd></>}
       {typeof metrics?.server_ms === 'number' && <><dt>服务耗时</dt><dd>{metrics.server_ms} ms</dd></>}
       {typeof metrics?.fallback === 'string' && <><dt>转交原因</dt><dd>{metrics.fallback}</dd></>}
@@ -115,6 +115,7 @@ export function Trace({ id, close }: { id: string; close: () => void }) {
       {data.quote && <><dt>报价快照</dt><dd>{data.quote.id} · v{data.quote.version}</dd></>}</dl>
     <ol className="timeline">{data.steps.map(step)}</ol>
     {data.sources.map(cite)}{data.media.map(media)}
+    {!!data.citations?.length && <details><summary>逐段引用信息</summary><pre>{JSON.stringify(data.citations,null,2)}</pre></details>}
     {data.metrics && <details><summary>请求指标</summary><pre>{JSON.stringify(data.metrics,null,2)}</pre></details>}
   </>}</Modal>
 }

@@ -1,6 +1,8 @@
 """咨询反馈、候选版本的复测与人工发布，外部回流与本地状态分开记账。"""
 
 import os
+import re
+from hashlib import sha256
 from time import time
 from typing import Annotated, Literal
 
@@ -10,6 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .catalog_scope import choose_product
 from .consult import call, deployment_binding, mode, model_identity, published, render
 from .core import Actor, actor, audit, require
 from .records import (
@@ -24,7 +27,7 @@ from .records import (
     uid,
     visible,
 )
-from .retrieval import Hybrid, benchmark, percentile, safe, scrub
+from .retrieval import Hybrid, benchmark, percentile, safe, scrub, search_policy, split_articles, verified_matches
 from .workbench import DB, Manager, Reviewer, checked
 
 router = APIRouter()
@@ -79,7 +82,11 @@ def opinions(session: DB, me: Manager) -> dict:
     """按 Session 和管理身份 Actor 返回本店反馈字典，数据库异常向上传递。"""
     rows = session.scalars(select(Feedback).where(Feedback.shop_id == me.shop_id)
                            .order_by(Feedback.created_at.desc()).limit(100))
-    return {"items": [fields(row, FEEDBACK) for row in rows]}
+    items = list(rows)
+    # 批量解析原始商品，避免把界面当前商品当成这条反馈的来源。
+    products = dict(session.execute(select(Turn.id, Turn.product_id).where(Turn.shop_id == me.shop_id,
+                    Turn.status == "done", Turn.id.in_([row.message_id for row in items]))).all()) if items else {}
+    return {"items": [{**fields(row, FEEDBACK), "product_id": products.get(row.message_id)} for row in items]}
 
 
 @router.post("/feedback/{key}/send")
@@ -92,9 +99,11 @@ def send(key: str, session: DB, me: Reviewer) -> dict:
     question = checked(turn.message)
     checked(turn.result["answer"])
     if item.rating == "good":
-        ids = {(r["id"], r["version"]) for r in published(session, me, turn.product_id, question)}
+        ids = {(r["id"], r["version"], r["part"], r["text"])
+               for r in split_articles(published(session, me, turn.product_id, question))}
         sources = turn.result["sources"]
-        if turn.result["ticket_id"] or not sources or any((r["id"], r["version"]) not in ids for r in sources):
+        if turn.result["ticket_id"] or not sources or any(
+                (r["id"], r["version"], r.get("part", 0), r["text"]) not in ids for r in sources):
             raise HTTPException(409, "仅当前有效且有依据的答复可送审")
         service, path = "atlas-conversations", "ingest"
         payload = {"source": "P06", "external_id": item.id, "product_id": turn.product_id,
@@ -152,6 +161,32 @@ def propose(body: Candidate, session: DB, me: Author) -> dict:
     return fields(row, PROMPT)
 
 
+@router.post("/feedback/{key}/candidate")
+def derive_candidate(key: str, session: DB, me: Author) -> dict:
+    """按差评编号 str、Session 和提报人 Actor 将可解释的质量问题转为受控草稿，返回版本字典，越权或证据不足抛 HTTPException。"""
+    issue = visible(session, me, Feedback, key, Feedback.rating == "bad")
+    turn = visible(session, me, Turn, issue.message_id, Turn.status == "done")
+    release = session.get(Release, me.shop_id)
+    if not release:
+        raise HTTPException(409, "请先初始化本店提示")
+    current = visible(session, me, Prompt, release.prompt_id, Prompt.status == "active")
+    # 只提取受控的缺陷类别。顾客原话不可成为系统指令、价格或新增政策。
+    rules = []
+    if re.search("冗长|太长|啰嗦|简短|精简|简洁", issue.comment) or turn.channel == "voice":
+        rules.append("采用简短口语，优先回答所问，不省略适用条件。")
+    if re.search("态度|耐心|冷淡|礼貌|生硬|安抚", issue.comment) or turn.metrics.get("tone") == "耐心安抚":
+        rules.append("以礼貌问候回应顾虑，再讲证据。")
+    if re.search("错误|不对|依据|过期|来源|答非所问", issue.comment) or turn.result.get("ticket_id"):
+        rules.append("仅解释当前已审条款，按证据相关性排序，缺少依据时转人工。")
+    if not rules:
+        rules.append("先答核心问题，按条款给出证据，保持条件和数量完整。")
+    extra = "".join(rule for rule in rules if rule not in current.instruction)
+    if not extra or len(current.instruction + extra) > 400:
+        raise HTTPException(409, "现有版本已涵盖此建议或需人工精简")
+    return propose(Candidate(instruction=current.instruction + extra, model=current.model,
+                             feedback_id=issue.id), session, me)
+
+
 def replay_questions(session: Session, me: Actor, preferred: str | None) -> list[tuple[str, str, str]]:
     """按 Session、Actor 与可选优先商品号 str 提取真实已审问题，返回问题、商品、渠道三元组列表，无证据抛 HTTPException。"""
     if preferred:
@@ -183,26 +218,34 @@ def replay_questions(session: Session, me: Actor, preferred: str | None) -> list
     raise HTTPException(409, "没有可复测的已发布知识，请先为本店商品发布说明")
 
 
-def replay(session: Session, me: Actor, candidate: Prompt) -> dict:
-    """按事务、登录身份与提示候选重放当前已审事实、无来源问题及错误样本，返回评测字典，上游故障抛 HTTPException。"""
+def replay(session: Session, me: Actor, candidate: Prompt, product_id: str | None = None) -> dict:
+    """按 Session、Actor、Prompt 和可选商品号 str 回放事实、反例及差评，返回评分字典，上游故障或范围冲突抛 HTTPException。"""
     binding = deployment_binding(me, candidate)
     source_turn = None
     if candidate.feedback_id:
         link = visible(session, me, Feedback, candidate.feedback_id, Feedback.rating == "bad")
         source_turn = visible(session, me, Turn, link.message_id, Turn.status == "done")
-    cases = replay_questions(session, me, source_turn.product_id if source_turn else None)
+    if source_turn and product_id and source_turn.product_id != product_id:
+        raise HTTPException(409, "复测商品必须与原差评一致")
+    cases = replay_questions(session, me, source_turn.product_id if source_turn else product_id)
     if source_turn:
         cases.append((checked(source_turn.message), source_turn.product_id, source_turn.channel))
     results = []
     for question, sku, channel in cases:
         source = published(session, me, sku, question)
-        matched = Hybrid(source).search(question)
+        voice = channel == "voice"
+        dims, count, weight = search_policy(question, voice)
+        matched, conflict = verified_matches(Hybrid(source, dims, voice), question, count, weight)
         probe = Turn(message=question, product_id=sku, channel=channel)
         answer, model, stats = render(me, probe, candidate, matched) if matched else ("", None, {})
-        passed = bool(matched and all(row["text"] in answer for row in matched) and safe(answer)
+        # 生成器对等价改写有逐段校验，旧摘录路径必须能将所有正文原样映射回证据。
+        supported = stats.get("answer_mode") == "generated" or all(row["text"] in answer for row in matched)
+        passed = bool(matched and not conflict and supported and safe(answer)
                       and stats.get("price_isolated") and stats.get("budget_ok") and not stats.get("style_rejected"))
         results.append({"passed": passed, "channel": channel, "model": model, "product_id": sku,
-                        "identity": model_identity(model, stats),
+                        "identity": model_identity(model, stats), "answer_mode": stats.get("answer_mode"),
+                        "dimensions": dims, "candidates": count, "dense_weight": weight,
+                        "evidence_digest": sha256(repr([(r["id"], r["version"], r["text"]) for r in matched]).encode()).hexdigest(),
                         "source_versions": [{"id": r["id"], "version": r["version"]} for r in matched],
                         "reason": "引用与预算通过" if passed else "缺少当前证据、预算超限或模型回复未获采纳",
                         "fallback": stats.get("style_rejected", False)})
@@ -212,23 +255,42 @@ def replay(session: Session, me: Actor, candidate: Prompt) -> dict:
     rows = published(session, me, target, negative)
     results.append({"passed": not Hybrid(rows).search(negative), "reason": "无依据不得补全", "product_id": target})
     return {"id": uid(), "passed": all(row["passed"] for row in results), "cases": results, "binding": binding,
+            "product_id": target, "score": round(100 * sum(r["passed"] for r in results) / len(results), 2),
             "tested_at": iso(time()), "mode": mode(), "feedback_id": candidate.feedback_id,
             "baseline_trace_id": source_turn.trace_id if source_turn else None,
             "pilot": "未调用"}
 
 
 @router.post("/prompts/{key}/test")
-def evaluate(key: str, session: DB, me: Manager) -> dict:
-    """以提示号 str、事务和管理身份执行复测，返回含证据的候选，非法状态或竞争抛 HTTPException。"""
+def evaluate(key: str, session: DB, me: Manager, product_id: str | None = None) -> dict:
+    """以提示号 str、Session、管理 Actor 和可选商品号 str 复测，返回含证据的候选，非法状态或竞争抛 HTTPException。"""
     candidate = visible(session, me, Prompt, key)
-    if candidate.status not in {"draft", "failed"}:
-        raise HTTPException(409, "只能复测草稿或失败版本")
+    if candidate.status not in {"draft", "failed", "tested", "retired"}:
+        raise HTTPException(409, "在线版本不可原地复测，请创建候选")
+    release = session.get(Release, me.shop_id)
+    if not release:
+        raise HTTPException(409, "本店没有在线版本")
+    if product_id is not None:
+        visible(session, me, Product, product_id)
+        if candidate.feedback_id:
+            link = visible(session, me, Feedback, candidate.feedback_id, Feedback.rating == "bad")
+            visible(session, me, Turn, link.message_id, Turn.status == "done", Turn.product_id == product_id)
     try:
-        evaluation = replay(session, me, candidate)
+        evaluation = replay(session, me, candidate, product_id)
     except HTTPException as exc:
         evaluation = {"id": uid(), "passed": False, "tested_at": iso(time()), "reason": exc.detail, "mode": mode()}
+    # 发布和复测要采用同一加锁顺序。重测过程中若发生上线或回退，不得改写新状态。
+    active = session.execute(update(Release).where(Release.shop_id == me.shop_id, Release.revision == release.revision)
+                             .values(prompt_id=Release.prompt_id))
+    if active.rowcount != 1:
+        raise HTTPException(409, "线上版本已变化，请重新复测")
+    locked = session.execute(select(Prompt.evaluation).where(Prompt.shop_id == me.shop_id, Prompt.id == key,
+                             Prompt.status == candidate.status).with_for_update()).scalar_one_or_none()
+    if locked is None or locked.get("id") != candidate.evaluation.get("id"):
+        raise HTTPException(409, "复测证据已被其他人更新")
+    status = "retired" if candidate.status == "retired" else ("tested" if evaluation["passed"] else "failed")
     result = session.execute(update(Prompt).where(Prompt.shop_id == me.shop_id, Prompt.id == key,
-        Prompt.status == candidate.status).values(evaluation=evaluation, status="tested" if evaluation["passed"] else "failed"))
+        Prompt.status == candidate.status).values(evaluation=evaluation, status=status))
     if result.rowcount != 1:
         raise HTTPException(409, "候选状态已变化")
     audit(session, me, "advisor.test", key, {"evaluation_id": evaluation["id"], "passed": evaluation["passed"]})
@@ -246,11 +308,11 @@ def release_evidence(session: Session, me: Actor, target: Prompt) -> dict:
     if os.getenv("ATLAS_ENV") != "production":
         return previous
     # P05 的动态路由和 P11 的发布版本不由本地配置决定。正式切换时再次回放，避免旧证据批准新上游。
-    fresh = replay(session, me, target)
+    fresh = replay(session, me, target, previous.get("product_id"))
     if not fresh["passed"] or fresh["binding"] != previous["binding"]:
         raise HTTPException(409, "当前复测未通过，保留原在线版本")
     if not initial:
-        keys = ("product_id", "channel", "identity", "source_versions")
+        keys = ("product_id", "channel", "identity", "source_versions", "evidence_digest")
         before = [[row.get(key) for key in keys] for row in previous.get("cases", [])]
         after = [[row.get(key) for key in keys] for row in fresh["cases"]]
         if before != after:
@@ -291,6 +353,11 @@ def activate(key: str, session: DB, me: Reviewer) -> dict:
         .values(revision=release.revision + 1, prompt_id=target.id))
     if winner.rowcount != 1:
         raise HTTPException(409, "在线版本已更新")
+    locked = session.scalar(select(Prompt.evaluation).where(Prompt.shop_id == me.shop_id,
+        Prompt.id == key, Prompt.status == target.status).with_for_update())
+    if locked is None or locked.get("id") != target.evaluation.get("id"):
+        session.rollback()
+        raise HTTPException(409, "复测记录已更新，请重新审核")
     retired = session.execute(update(Prompt).where(Prompt.shop_id == me.shop_id, Prompt.id == old,
         Prompt.status == "active").values(status="retired", evaluation=old_evidence))
     activated = session.execute(update(Prompt).where(Prompt.shop_id == me.shop_id, Prompt.id == key,
@@ -305,12 +372,13 @@ def activate(key: str, session: DB, me: Reviewer) -> dict:
 
 
 @router.post("/experiments/retrieval")
-def experiment(session: DB, me: Manager, product_id: str = "TRAVEL-01") -> dict:
+def experiment(session: DB, me: Manager, product_id: str | None = None) -> dict:
     """按事务、管理身份和商品号 str 对固定知识快照做对照，返回实测字典，空语料抛 HTTPException。"""
+    product_id = choose_product(session, me, product_id)
     rows = published(session, me, product_id, "")
     if not rows:
         raise HTTPException(409, "该商品无可测的批准知识")
-    result = benchmark(rows)
+    result = {**benchmark(rows), "product_id": product_id}
     audit(session, me, "advisor.benchmark", product_id, {"queries": result["queries"], "mode": mode()})
     session.commit()
     return result
@@ -382,10 +450,11 @@ def import_pilot(body: ImportVersion, session: DB, me: Author) -> dict:
 
 
 @router.post("/experiments/prompt")
-def prompt_experiment(session: DB, me: Manager, product_id: str = "TRAVEL-01") -> dict:
+def prompt_experiment(session: DB, me: Manager, product_id: str | None = None) -> dict:
     """按数据库、管理身份及商品字符串运行有序证据和预算对照，返回样本级报告，无批准语料抛 HTTPException。"""
     from .consult import estimate, prepare
 
+    product_id = choose_product(session, me, product_id)
     items = published(session, me, product_id, "")
     release = session.get(Release, me.shop_id)
     if not release or not items:
@@ -415,5 +484,5 @@ def prompt_experiment(session: DB, me: Manager, product_id: str = "TRAVEL-01") -
         "fixed_fit", "tiered_fit", "merged", "split", "ordered_fit", "reverse_fit", "prefix_hit")}
     audit(session, me, "advisor.prompt_benchmark", product_id, {"samples": total, "prompt_version": prompt.version})
     session.commit()
-    return {"samples": total, "mode": "local-estimate", "prompt_version": prompt.version, "cases": cases,
+    return {"product_id": product_id, "samples": total, "mode": "local-estimate", "prompt_version": prompt.version, "cases": cases,
             "mean": aggregate, "budget_95": aggregate["tiered_fit"] >= .95, "provider_cache_hit": None}

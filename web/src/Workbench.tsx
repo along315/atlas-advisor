@@ -10,7 +10,7 @@ const ticketStatus: Record<string, string> = { open: '待处理', pending: '待�
 /** 展示可选商品范围。参数为商品、当前值和切换回调，返回选择器，无异常。 */
 export function ProductFilter({ items, value, change, all = true }: { items: Goods[]; value: string; change: (value: string) => void; all?: boolean }) {
   /** 渲染商品。参数为商品对象，返回选项，无异常。 */
-  function option(item: Goods) { return <option key={item.id} value={item.id}>{item.name}</option> }
+  function option(item: Goods) { return <option key={item.id} value={item.id}>{item.name} · {item.id}</option> }
   /** 分发商品选择。参数为选择器事件，无返回值和异常。 */
   function select(event: ChangeEvent<HTMLSelectElement>) { change(event.target.value) }
   return <select aria-label="筛选商品" value={value} onChange={select}>{all && <option value="">全部商品</option>}{items.map(option)}</select>
@@ -35,10 +35,12 @@ export function Orders({ items, chat }: { items: Goods[]; chat: () => void }) {
       <div className="empty panel"><ShoppingBag/>暂无符合条件的意向单。<button onClick={chat}>去咨询商品</button></div>)}</>
 }
 
+type ProductLinks = { consult: (id: string) => void; materials: (id: string) => void }
+
 /** 在服务端当前版本上调价。参数为商品、编辑权限、刷新与加载状态，返回定价表单，异常保留原输入。 */
-function PriceCard({ item, operate, reload, loading }: { item: Goods; operate: boolean; reload: () => void; loading: boolean }) {
+function PriceCard({ item, operate, reload, loading, consult, materials }: ProductLinks & { item: Goods; operate: boolean; reload: () => void; loading: boolean }) {
   const action = useAction()
-  const [amount,setAmount] = useState(((item.price_cents ?? 0) / 100).toFixed(2))
+  const [amount,setAmount] = useState(item.price_cents == null ? '' : (item.price_cents / 100).toFixed(2))
   const [available,setAvailable] = useState(!!item.available)
   /** 更新输入的十进制字符串。参数为输入事件，无返回值和异常。 */
   function edit(event: ChangeEvent<HTMLInputElement>) { setAmount(event.target.value) }
@@ -54,6 +56,10 @@ function PriceCard({ item, operate, reload, loading }: { item: Goods; operate: b
   }
   /** 校验价格并提交。参数为表单事件，无返回值，失败由操作栏提示。 */
   function submit(event: FormEvent) { event.preventDefault(); if (dirty && valid && operate) void action.run(save) }
+  /** 携带本卡商品进入资料维护。无参数、返回值和异常。 */
+  function library() { materials(item.id) }
+  /** 新开本商品的咨询。无参数、返回值和异常。 */
+  function tryChat() { consult(item.id) }
   return <form className="panel stack" onSubmit={submit}><div className="between"><h2><Package size={19}/> {item.name}</h2>
     <span className={'badge ' + (item.available ? 'success' : 'warning')}>{item.available ? '可报价' : '已暂停报价'}</span></div>
     <small className="mono">{item.id} · v{item.version}</small>
@@ -62,17 +68,27 @@ function PriceCard({ item, operate, reload, loading }: { item: Goods; operate: b
       {!valid && <p className="error">请输入 0.01 至 20,000,000 的金额，最多两位小数。</p>}
       <label className="check"><input type="checkbox" checked={available} onChange={toggle}/>启用定价服务</label>
       {action.notice}<button className="primary" disabled={action.busy || loading || !valid || !dirty}><Save/>保存定价</button></>}
+    <div className="between"><button type="button" className="link" onClick={library}><BookOpen/>查看商品资料</button>
+      <button type="button" className="small" onClick={tryChat}>试问此商品</button></div>
   </form>
 }
 
 /** 展示本店定价配置。参数为商品列表、运营权限、重读函数及加载状态，返回配置页，无异常。 */
-export function Pricing({ items, operate, reload, loading }: { items: Goods[]; operate: boolean; reload: () => void; loading: boolean }) {
+export function Pricing({ items, operate, reload, loading, materials, consult }: ProductLinks & { items: Goods[]; operate: boolean; reload: () => void; loading: boolean }) {
+  const [registered, setRegistered] = useState('')
+  /** 按接口返回编码回读登记商品。参数为商品编码字符串，无返回值和异常。 */
+  function created(id: string) { setRegistered(id); reload() }
+  /** 优先展示刚刚登记的商品。参数为两个商品对象，返回排序比较值，无异常。 */
+  function recent(a: Goods,b: Goods) { return Number(b.id === registered) - Number(a.id === registered) }
+  /** 确认登记结果在当前目录可见。参数为商品对象，返回布尔值，无异常。 */
+  function found(item: Goods) { return item.id === registered }
   /** 以版本作为编辑边界。参数为商品，返回定价卡片，无异常。 */
-  function card(item: Goods) { return <PriceCard key={item.id + '-' + item.version} item={item} operate={operate} reload={reload} loading={loading}/> }
+  function card(item: Goods) { return <PriceCard key={item.id + '-' + item.version} item={item} operate={operate} reload={reload} loading={loading} materials={materials} consult={consult}/> }
   return <><div className="page-head"><div><h1>商品与定价</h1><p>更改仅作用于本店。历史报价保留快照，提交意向时重新核价。</p></div>
     <button onClick={reload} disabled={loading}><RefreshCw/>重新读取</button></div>
-    {operate && <Register reload={reload}/>}
-    <div className="grid-2">{items.map(card)}</div>{!items.length && !loading && <div className="empty">本店暂无商品。</div>}</>
+    {operate && <Register reload={created}/>}
+    {registered && !loading && <p className="notice" role="status">{items.some(found) ? '已从本店目录核对登记结果 · ' : '登记请求已完成，当前目录中未找到该商品 · '}{registered}</p>}
+    <div className="grid-2">{[...items].sort(recent).map(card)}</div>{!items.length && !loading && <div className="empty">本店暂无商品。</div>}</>
 }
 
 /** 展示工单状态。参数为状态代码，返回标签，无异常。 */
@@ -203,9 +219,11 @@ function Asset({ item, operate, reload }: { item: Media; operate: boolean; reloa
 }
 
 /** 管理本地知识和媒体，联动模式显示真实维护入口名称。参数为商品、角色与模式，返回资料页，无异常。 */
-export function Library({ items, rights, local }: { items: Goods[]; rights: Rights; local: boolean }) {
+export function Library({ items, rights, local, initial, consult, openCatalog }: { items: Goods[]; rights: Rights; local: boolean; initial: string; consult: (id: string) => void; openCatalog: () => void }) {
   const [media,setMedia] = useState(false)
-  const [sku,setSku] = useState('')
+  const [sku,setSku] = useState(initial)
+  /** 试问当前筛选商品。无参数、返回值和异常。 */
+  function ask() { if (sku) consult(sku) }
   const [query,setQuery] = useState('')
   const list = useResource<List<Article | Media>>(local ? media ? '/api/media' : '/api/knowledge' : '')
   /** 转到媒体。无参数、返回值和异常。 */
@@ -226,7 +244,9 @@ export function Library({ items, rights, local }: { items: Goods[]; rights: Righ
   function created(id: string) { setSku(id); setQuery(''); list.refresh() }
   const results = list.data?.items.filter(match) ?? []
   return <><div className="page-head"><div><h1>知识与媒体</h1><p>咨询仅引用已发布说明和当前可用的媒体。</p></div>
-    {local && <button onClick={list.refresh}><RefreshCw/>重新读取</button>}</div>
+    <div className="actions">{sku && <button className="primary" onClick={ask}>试问此商品</button>}
+      {local && <button onClick={list.refresh}><RefreshCw/>重新读取</button>}</div></div>
+    {!items.length && <div className="notice info between">本店还没有可关联商品。<button onClick={openCatalog}>查看商品与定价</button></div>}
     {!local ? <p className="notice info">联动模式已启用。请在对话数据工坊审核知识，在多模态素材库管理媒体。</p> : <>
       <div className="between"><div className="tabs"><button className={!media ? 'active' : ''} onClick={knowledge}><BookOpen/>商品知识</button>
         <button className={media ? 'active' : ''} onClick={assets}><Images/>商品媒体</button></div>
@@ -246,7 +266,7 @@ function parseAmount(amount: string) {
 }
 
 /** 正式空店可由运营登记商品。参数为提交后回读函数，返回商品登记表单，接口失败时保留内容。 */
-function Register({ reload }: { reload: () => void }) {
+function Register({ reload }: { reload: (id: string) => void }) {
   const action = useAction()
   /** 收集商品信息。参数为表单事件，无返回值，输入与接口错误由操作栏显示。 */
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -257,11 +277,11 @@ function Register({ reload }: { reload: () => void }) {
     async function register() {
       const cents = parseAmount(String(data.get('amount')).trim())
       if (!cents) throw new Error('请输入 0.01 至 20,000,000 的金额，最多两位小数。')
-      await post('/api/products', { id:String(data.get('id')).trim(), name:String(data.get('name')).trim(), currency:data.get('currency'),
+      const product = await post<Goods>('/api/products', { id:String(data.get('id')).trim(), name:String(data.get('name')).trim(), currency:data.get('currency'),
         price_cents:cents, available:data.has('available') })
-      form.reset(); reload()
+      form.reset(); reload(product.id)
     }
-    void action.run(register,'商品已登记。')
+    void action.run(register)
   }
   return <details className="panel"><summary>登记新商品</summary>
     <form className="form-grid" onSubmit={submit}><label>商品编码<input name="id" required maxLength={64} pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"/></label>
@@ -289,7 +309,7 @@ function NewArticle({ items, sku, created }: { items: Goods[]; sku: string; crea
     void action.run(save,'已生成待审核的知识草稿。')
   }
   /** 渲染可维护商品。参数为商品对象，返回选项，无异常。 */
-  function option(item: Goods) { return <option key={item.id} value={item.id}>{item.name}</option> }
+  function option(item: Goods) { return <option key={item.id} value={item.id}>{item.name} · {item.id}</option> }
   return <details className="panel"><summary>新增商品知识</summary>
     <form className="form-grid" onSubmit={submit}><label>关联商品<select name="product_id" key={sku} defaultValue={sku || items[0].id}>{items.map(option)}</select></label>
       <label>知识问题<input name="question" maxLength={300} required/></label><label className="full">待审说明<textarea rows={3} required maxLength={1000} name="text"/></label>

@@ -116,3 +116,24 @@
   & .voice-lab .check input { margin-top: 4px; }
   & .composer:focus-within { box-shadow: inset 0 2px 0 var(--primary); }
 }
+[data-product=advisor] {
+  & .store-name span { display:block; max-width:min(24vw,230px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  & .sample-prompt { display:flex; align-items:center; gap:8px; margin-top:13px; }
+  & .sample-prompt button { border:0; background:transparent; color:var(--primary-hover); font-size:13px; padding:4px; }
+  & .sample-prompt button svg:first-child { display:none; }
+  & .sample-prompt button svg:last-child { width:14px; }
+  & .sku-list .list { max-height: 34dvh; overflow-y:auto; }
+  & .sku-list .list-item span:not(.sku-icon) { min-width:0; overflow-wrap:anywhere; }
+  & .sku-list .list-item .mono { white-space:normal; }
+}
+[data-product=advisor] {
+  & .answer-audio { display:flex; align-items:center; gap:6px; flex-wrap:wrap; max-width:100%; }
+  & .answer-audio audio { width:min(238px,100%); height:34px; }
+  & .answer-origin { display:block; margin-block:5px; color:var(--muted); }
+  & .voice-lab .bare { min-width:0; }
+  & .voice-lab .stack { gap:10px; min-width:0; }
+  & .voice-lab .check { line-height:1.6; }
+  & .voice-lab p, & .voice-lab label { overflow-wrap:anywhere; font-size:13px; }
+  & .message.assistant > .between:first-child { flex-wrap:wrap; }
+  & .inset .mono { overflow-wrap:anywhere; }
+}

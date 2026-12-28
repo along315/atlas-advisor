@@ -23,6 +23,9 @@ export function Dictation({ fill, message, disabled }: { fill: (text: string) =>
   /** 组件切换时回收拾音。无参数，返回清理函数，无异常。 */
   function release() { return stop }
   useEffect(release, [])
+  /** 提交和切换操作期间终止设备听写，防止过期结果覆盖新输入。无参数、返回值和异常。 */
+  function suspend() { if (disabled) { stop(); setListening(false) } }
+  useEffect(suspend,[disabled])
   /** 清除收音状态。无参数、返回值和异常。 */
   function finish() { setListening(false); active.current = null }
   /** 识别不可用时提示。无参数、返回值和异常。 */
@@ -85,5 +88,5 @@ export function Speak({ answer }: { answer: string }) {
       window.speechSynthesis.speak(utterance); setPlaying(true)
     } catch { fail() }
   }
-  return <span><button className="small ghost" onClick={read}><Volume2/>{playing ? '停止' : '朗读'}</button>{note && <small role="status">{note}</small>}</span>
+  return <span><button className="small ghost" onClick={read}><Volume2/>{playing ? '停止' : '本机朗读'}</button>{note && <small role="status">{note}</small>}</span>
 }

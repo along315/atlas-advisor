@@ -120,9 +120,9 @@ CREATE TABLE advisor_turn (
     UNIQUE (trace_id)
 );
 
-CREATE INDEX ix_advisor_turn_session_id ON advisor_turn (session_id);
-
 CREATE INDEX ix_advisor_turn_shop_id ON advisor_turn (shop_id);
+
+CREATE INDEX ix_advisor_turn_session_id ON advisor_turn (session_id);
 
 CREATE TABLE advisor_quote (
     owner VARCHAR NOT NULL,

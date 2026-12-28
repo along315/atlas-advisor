@@ -76,7 +76,7 @@ def initialize(base_port: int) -> None:
         for key in ("app", "web/src", "web/public", "docs/samples"):
             if (source / key).is_dir():
                 shutil.copytree(source / key, folder / key, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env"))
-        for key in ("Dockerfile", ".dockerignore", "compose.yaml", "compose.cli.yaml", ".env.example",
+        for key in ("Dockerfile", ".dockerignore", "compose.yaml", "compose.cli.yaml", "compose.models.yaml", ".env.example",
                     "requirements.txt", "requirements-domain.txt", "scripts/atlas.sh", "web/package.json",
                     "web/package-lock.json", "web/tsconfig.json", "web/index.html", "web/vite.config.ts"):
             (folder / key).parent.mkdir(exist_ok=True, parents=True)
@@ -155,6 +155,11 @@ def main() -> None:
         if options.action == "down":
             for name in reversed(list(NAMES.values())):
                 compose(LAB / name, "down")
+            # 独立部署只清理自身网络。联调总线须在所有端点断开后释放，否则多轮验收会耗尽 Docker 地址池。
+            marker = LAB / "network-ready"
+            if marker.exists():
+                command(LAB, "docker", "network", "rm", network)
+                marker.unlink()
             return
         password = None
         if options.action == "check" or any(not (LAB / name / "seeded").exists() for name in NAMES.values()):

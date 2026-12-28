@@ -1,6 +1,6 @@
 import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react'
 import { AlertCircle, ChevronRight, Layers3, LogOut, Menu, RefreshCw, Store, X, type LucideIcon } from 'lucide-react'
-import { api, logout, type User } from './api'
+import { api, ApiError, logout, type User } from './api'
 
 export type List<T> = { items: T[] }
 type Result<T> = { path: string; data?: T; error?: string; loading: boolean }
@@ -50,7 +50,11 @@ export function useResource<T>(path: string) {
     /** 保留可供核对的旧记录并提示重新获取。参数为未知异常，无返回值，无异常。 */
     function failed(reason: unknown) {
       /** 标记当前资源的错误。参数为旧资源对象，返回新状态，无异常。 */
-      function mark(old: Result<T>) { return { ...old, loading: false, error: errorText(reason) } }
+      function mark(old: Result<T>) {
+        // 权限丢失和资源撤回必须立即清空旧数据，避免重试时仍可读取已失效资料。
+        const denied = reason instanceof ApiError && [401,403,404,410].includes(reason.status)
+        return { ...old, data:denied ? undefined : old.data, loading:false, error:errorText(reason) }
+      }
       if (!controller.signal.aborted) setState(mark)
     }
     setState(pending)
@@ -152,7 +156,7 @@ export function Workspace({ user, name, slug, icon: Icon, mode, page, menu, navi
       <header className="topbar">
         <button className="icon-btn menu-toggle" ref={trigger} aria-label="菜单" aria-controls="nav" aria-expanded={open} onClick={show}><Menu/></button>
         <div className="breadcrumb"><span>{name}</span><ChevronRight/><strong>{page}</strong></div>
-        <div className="top-actions">{mode && <span className="badge info">{mode}</span>}<span className="row"><Store size={16}/>{user.shop_id === 'shop-a' ? 'A 店' : user.shop_id === 'shop-b' ? 'B 店' : user.shop_id}</span></div>
+        <div className="top-actions">{mode && <span className="badge info">{mode}</span>}<span className="row store-name" title={user.shop_id}><Store size={16}/><span>{user.shop_id}</span></span></div>
       </header>
       <main className="content">{children}</main>
     </div>
@@ -170,7 +174,15 @@ export type Turn = {
   channel: string; trace_id: string; sources: Citation[]; media: Media[]; quote?: Quote | null; ticket_id?: string | null
   steps: { name: string; status: string; ms: number; run_id?: string; request_id?: string }[]
   model: string; prompt_version: number; mode: string; metrics?: Record<string, unknown>
+  answer_mode?: string; citations?: { id: string; version: number; part?: number }[]
 }
+/** 把答复来源转换为界面标签。参数为服务端答复模式字符串，返回已知标签或原始模式，无异常。 */
+export function answerMode(mode: string) {
+  const names: Record<string,string> = { generated:'已核对来源的生成答复', extractive:'知识原文', model_error:'模型暂不可用 · 改用知识原文',
+    model_rejected:'生成内容未通过核验 · 改用知识原文', direct:'独立报价或媒体', handoff:'已转人工', legacy_style:'仅调整表达风格' }
+  return names[mode] ?? mode
+}
+
 export type Rights = { operate: boolean; review: boolean; reply: boolean; staff: boolean; manage: boolean }
 export type Session = { id: string; product_id: string; updated_at: string }
 

@@ -1,15 +1,16 @@
 """按场景创建临时多仓环境。每仓独立解释器、SQLite、文件目录和认证密钥。"""
 
+import hashlib
 import json
 import os
 import secrets
 import subprocess
 import sys
 import time
+import tempfile
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-import tempfile
 from tempfile import TemporaryDirectory
 
 import httpx
@@ -23,9 +24,13 @@ REPOS = {int(number): name for number, name, _ in
 class Lab:
     """在场景内复用各仓的登录会话，保留真实跨仓 HTTP 状态和模型输入检查结果。"""
 
-    def __init__(self, root: Path, numbers: tuple[int, ...], stack: ExitStack) -> None:
-        """接收目录、仓号元组和资源栈，构造空会话及一次性凭证，无返回值，未知仓号抛 KeyError。"""
+    def __init__(self, root: Path, numbers: tuple[int, ...], stack: ExitStack, *, blank: bool = False,
+                 checked_prices: tuple[int, ...] = (), tuning_product: str = "") -> None:
+        """以 Path 目录、整数仓号元组和 ExitStack 资源栈创建会话。blank 为是否跳过样本的布尔值，checked_prices 为待监控的整数分元组，tuning_product 为可选训练商品编码字符串。无返回值，未知仓号抛 KeyError。"""
         self.root = root
+        self.blank = blank
+        self.checked_prices = checked_prices
+        self.tuning_product = tuning_product
         self.stack = stack
         self.password = secrets.token_urlsafe(24)
         self.processes: dict[str, subprocess.Popen] = {}
@@ -43,13 +48,18 @@ class Lab:
         routes = {f"{dst}.test": str(self.root / (dst + ".sock")) for dst in peers}
         env = {
             "PATH": os.environ["PATH"], "PYTHONPATH": str(ROOT / name),
+            # 一个案例可能驻留多个解释器。限制各自的数值库线程，避免每仓都按宿主机全部核心扩张。
+            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
             "HOME": str(self.root), "TMPDIR": str(self.root), "PYTHONDONTWRITEBYTECODE": "1",
+            "QA_BLANK": "1" if self.blank else "0", "QA_CHECK_PRICES": json.dumps(self.checked_prices),
             "ATLAS_LLM_MODE": "offline", "QA_PASSWORD": self.password, "QA_ROUTES": json.dumps(routes),
             "ATLAS_SECURE_COOKIE": "0", "ATLAS_BOOTSTRAP_SCHEMA": "1", "ATLAS_DATA_DIR": str(self.root / name),
             "ATLAS_SERVICES_JSON": json.dumps(services), "ATLAS_PEERS_JSON": json.dumps(peers),
         }
         if name in self.processes:
             env.update(QA_RECOVER="1")
+        if name == "atlas-tuning" and self.tuning_product:
+            env.update(ATLAS_TUNING_PRODUCT_ID=self.tuning_product)
         if name == "atlas-harness":
             env.update(HARNESS_PROVIDER="gateway", OPENAI_MODEL="atlas-auto")
         if name == "atlas-coach" and "atlas-gateway" in self.names:
@@ -101,6 +111,25 @@ class Lab:
         return (self.root / REPOS[number] / file).read_text().splitlines()
 
 
+def matches_source(value: str, expected: str, shop: str = "shop-a") -> bool:
+    """按 value 外部编号、expected 来源对象和 shop 店铺三个字符串独立复算，返回匹配布尔值，无预期异常。"""
+    # UUID 的随机数字可能命中手机号等隐私规则。只接受对应店铺对完整来源键计算的摘要，不能按前缀放宽。
+    source = json.dumps([shop, expected], ensure_ascii=False, separators=(",", ":"))
+    return value == expected or value == "ref-" + hashlib.sha256(source.encode()).hexdigest()
+
+
+def replay_upload(client: httpx.Client, path: str, files: dict, *, data: dict | None = None) -> dict:
+    """以 client（HTTP 客户端）、path（地址）、files（字节文件字典）和可选 data（字段字典）重放，返回回执，限流格式错误抛 AssertionError，最终失败抛 HTTPStatusError。"""
+    response = client.post(path, files=files, data=data)
+    if response.status_code == 429:
+        # 上传响应发出之后，服务端还可能在关闭原文件。仅对明确限流遵守一次短期等待，重放时使用原始字节和同一业务编号。
+        delay = response.headers.get("Retry-After", "")
+        assert delay.isdecimal() and 1 <= int(delay) <= 5
+        time.sleep(int(delay))
+        response = client.post(path, files=files, data=data)
+    return response.raise_for_status().json()
+
+
 def stop(proc: subprocess.Popen) -> None:
     """关闭本场景创建的子进程。参数为进程对象，无返回值，系统错误抛 OSError。"""
     if proc.poll() is None:
@@ -113,12 +142,13 @@ def stop(proc: subprocess.Popen) -> None:
 
 
 @contextmanager
-def cluster(*numbers: int) -> Iterator[Lab]:
-    """按整数仓号列表启动独立场景，迭代返回 Lab，启动失败抛 RuntimeError，退出回收全部子进程。"""
+def cluster(*numbers: int, blank: bool = False, checked_prices: tuple[int, ...] = (),
+            tuning_product: str = "") -> Iterator[Lab]:
+    """按整数仓号、空库开关 blank（布尔值）、checked_prices（整数分元组）与 tuning_product（训练商品字符串）启动，迭代返回 Lab，失败抛 RuntimeError。"""
     tmp = Path(tempfile.gettempdir())
     tmp.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=tmp, prefix="qa-") as root, ExitStack() as stack:
-        lab = Lab(Path(root), numbers, stack)
+        lab = Lab(Path(root), numbers, stack, blank=blank, checked_prices=checked_prices, tuning_product=tuning_product)
         for name in lab.names:
             lab.start(name)
         for name in lab.names:

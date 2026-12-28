@@ -1,4 +1,4 @@
-"""单轮 WebRTC 数据通道。只接收主动授权的合成音频，传输超时和识别失败均保留文字入口。"""
+"""单轮 WebRTC 数据通道。只接收合成或明确授权的音频，传输超时和识别失败均保留文字入口。"""
 
 import asyncio
 import ipaddress
@@ -13,9 +13,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .core import Actor, SessionLocal, resolve_actor
-from .records import Conversation, Product, uid, visible
-from .voice import BLOCK, FRAME, MAX_FRAMES, STEP, Playout, synthesize, transcribe
+from .core import Actor
+from .records import uid
+from .voice import BLOCK, FRAME, MAX_FRAMES, STEP, Playout, capabilities, synthesize, transcribe
+from .voice_turn import Binding, Consent, bind, receive_pcm, speak_turn
 from .workbench import DB, User
 
 router = APIRouter()
@@ -28,10 +29,10 @@ class Offer(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     sdp: str = Field(min_length=16, max_length=32768)
     type: Literal["offer"]
-    consent: Literal["synthetic"]
+    consent: Consent
     request_id: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
     session_id: str | None = Field(None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
-    product_id: str = Field(default="TRAVEL-01", pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
+    product_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
 def validate_offer(sdp: str) -> None:
@@ -51,21 +52,11 @@ def validate_offer(sdp: str) -> None:
         raise HTTPException(422, "仅允许受信实验网段的数据通道，请切换文字") from exc
 
 
-def handle_pcm(raw: bytes, count: int, body: Offer, request: Request, me: Actor) -> dict:
-    """按合成 PCM、帧数、信令、原请求和身份完成识别与同一咨询链，返回答复，断权或不可靠识别抛 HTTPException。"""
-    from .domain import Chat, chat
-
+def handle_pcm(raw: bytes, count: int, bound: Binding, request: Request, me: Actor) -> dict:
+    """用 PCM 字节、帧数 int、Binding、Request 和 Actor 返回本轮答复，帧数不符或识别失败抛 HTTPException。"""
     if len(raw) != count * FRAME:
         raise HTTPException(422, "音频不完整")
-    with SessionLocal() as session:
-        if resolve_actor(request, session) != me:
-            raise HTTPException(403, "身份已变化")
-    text = transcribe(raw)
-    with SessionLocal() as session:
-        if resolve_actor(request, session) != me:
-            raise HTTPException(403, "身份已变化")
-        return chat(Chat(message=text, product_id=body.product_id, session_id=body.session_id,
-                         channel="voice", request_id=body.request_id), session, me)
+    return receive_pcm(raw, bound, request, me, transcribe, "rtc")
 
 
 async def close_after(key: str) -> None:
@@ -95,18 +86,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 @router.post("/voice/offer")
 async def offer(body: Offer, request: Request, session: DB, me: User) -> dict:
     """用 SDP 请求、HTTP 上下文、数据库和身份协商限时 WebRTC，返回应答字典，未授权、不可用或信令错误抛 HTTPException。"""
-    if os.getenv("ADVISOR_RTC") != "1" or not os.getenv("ADVISOR_SPEECH_BASE_URL"):
+    if not capabilities()["rtc"]:
         raise HTTPException(503, "实时语音尚未启用，请继续使用文字")
     try:
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
     except ImportError as exc:
         raise HTTPException(503, "未安装 WebRTC 运行依赖，请使用文字") from exc
     validate_offer(body.sdp)
-    visible(session, me, Product, body.product_id)
-    if body.session_id:
-        visible(session, me, Conversation, body.session_id, Conversation.owner == me.user_id,
-                Conversation.deleted.is_(False))
-    session.commit()
+    pinned = await asyncio.to_thread(bind, session, me, body.product_id, body.session_id, body.request_id, body.consent)
     if len(connections) >= 12:
         raise HTTPException(429, "语音连接已满，请切换文字")
     pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=[]))
@@ -165,11 +152,11 @@ async def offer(body: Offer, request: Request, session: DB, me: User) -> dict:
                 if stats["integrity"] < .75:
                     raise ValueError
                 # 先下发受检文字和独立卡片。TTS 失败不重复提交本轮，断线可按原请求号恢复。
-                result = await asyncio.to_thread(handle_pcm, pcm, count, body, request, me)
+                result = await asyncio.to_thread(handle_pcm, pcm, count, pinned, request, me)
                 if channel.readyState != "open":
                     return
                 channel.send(json.dumps({"type": "text", "turn": result, "network": stats}, ensure_ascii=False))
-                audio = await asyncio.to_thread(synthesize, result["answer"])
+                audio = await asyncio.to_thread(speak_turn, result["id"], request, me, synthesize)
                 for offset in range(0, len(audio), 16384):
                     while channel.readyState == "open" and channel.bufferedAmount > 262144:
                         await asyncio.sleep(.01)

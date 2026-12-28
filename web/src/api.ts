@@ -91,7 +91,7 @@ async function readError(response: Response): Promise<ApiError> {
  * 访问同源后端。字符串请求体默认视为 JSON，上传的 FormData 保留浏览器生成的边界。
  * @param path 以 /api/ 开头的接口路径字符串，或 /health。
  * @param init 可选 RequestInit，可传 AbortSignal、请求头和请求体。
- * @returns 解析后的泛型 T，纯文本接口返回字符串，无内容响应返回 undefined。
+ * @returns 解析后的泛型 T，纯文本接口返回字符串，WAV 返回 Blob，无内容响应返回 undefined。
  * @throws ApiError 表示非法地址、网络错误、接口错误或 JSON 解析失败；取消请求时透传 AbortError。
  */
 export async function api<T = void>(path: string, init: RequestInit = {}): Promise<T> {
@@ -124,9 +124,11 @@ export async function api<T = void>(path: string, init: RequestInit = {}): Promi
   if (response.status === 204 || response.status === 205 || init.method === "HEAD") {
     return undefined as T;
   }
+  const type = response.headers.get("content-type")?.toLowerCase() ?? "";
+  // 语音响应保留原始字节，继续使用相同的身份、过期通知和错误处理。
+  if (type.split(";")[0].trim() === "audio/wav") return await response.blob() as T;
   const body = await response.text();
   if (!body) return undefined as T;
-  const type = response.headers.get("content-type") ?? "";
   if (type.startsWith("text/html")) throw new ApiError(response.status, "服务返回了网页，请检查接口地址。");
   if (!type.includes("json")) return body as T;
   try {

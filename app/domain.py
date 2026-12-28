@@ -13,7 +13,8 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
-from . import llm, quality, rtc, voice, workbench
+from . import llm, quality, rtc, voice, voice_turn, workbench
+from .catalog_scope import check_catalog, choose_product
 from .consult import consult, guard, media_list, mode, published, step
 from .core import Actor, actor, audit, db, require
 from .records import (
@@ -34,13 +35,14 @@ from .records import (
     uid,
     visible,
 )
-from .retrieval import safe, scrub
+from .retrieval import safe, scrub, split_articles
 
 router = APIRouter()
 router.include_router(workbench.router)
 router.include_router(quality.router)
 router.include_router(voice.router)
 router.include_router(rtc.router)
+router.include_router(voice_turn.router)
 lifespan = rtc.lifespan
 logger = logging.getLogger(__name__)
 DB = Annotated[Session, Depends(db)]
@@ -153,6 +155,7 @@ def register(body: Registration, session: DB, me: Operator) -> dict:
 @router.get("/products")
 def products(session: DB, me: User) -> dict:
     """按 Session 和 Actor 读取商品列表，访客无预览价，返回字典，数据库异常向上传递。"""
+    check_catalog(session, me)
     mask = PRODUCT if me.role in {"operator", "admin", "reviewer"} else "id name"
     rows = session.scalars(select(Product).where(Product.shop_id == me.shop_id).order_by(Product.id.desc()).limit(100))
     return {"items": [fields(row, mask) for row in rows], "mode": mode()}
@@ -175,9 +178,10 @@ def find_turn(session: Session, me: Actor, request_id: str) -> Turn | None:
     ))
 
 
-def claim(session: Session, me: Actor, body: Chat) -> Turn:
-    """按事务、登录身份和咨询请求领取租约或恢复原轮，返回 Turn，重放冲突及过期会话抛 HTTPException。"""
-    fingerprint = sha256(body.model_dump_json().encode()).hexdigest()
+def claim(session: Session, me: Actor, body: Chat, voice_input: dict | None = None) -> Turn:
+    """按 Session、Actor、Chat 和可选语音快照字典领取租约，返回 Turn，内容冲突或会话过期抛 HTTPException。"""
+    check_catalog(session, me)
+    fingerprint = voice_input["digest"] if voice_input else sha256(body.model_dump_json().encode()).hexdigest()
     previous = find_turn(session, me, body.request_id)
     now = time()
     if previous:
@@ -197,8 +201,9 @@ def claim(session: Session, me: Actor, body: Chat) -> Turn:
     if body.session_id:
         convo = visible(session, me, Conversation, body.session_id,
                         Conversation.owner == me.user_id, Conversation.deleted.is_(False))
-    sku = body.product_id or (convo.product_id if convo else "TRAVEL-01")
-    visible(session, me, Product, sku)
+    if voice_input and convo and convo.revision != voice_input["revision"]:
+        raise HTTPException(409, "语音期间会话已变化，请核对当前商品再试")
+    sku = choose_product(session, me, body.product_id, convo)
     if body.media_id and mode() == "local":
         visible(session, me, Medium, body.media_id, Medium.product_id == sku, Medium.active.is_(True))
     if convo is None:
@@ -260,6 +265,7 @@ def current_product(session: Session, me: Actor, sku: str) -> Product:
 
 def as_message(session: Session, me: Actor, turn: Turn, *, recheck: bool = True) -> dict:
     """以事务、身份和原轮还原答复，recheck 开关控制历史来源复查，返回字典，权限异常抛 HTTPException。"""
+    check_catalog(session, me)
     response = {**fields(turn, IDENTITY), **turn.result}
     if me.role == "service" and response.get("steps"):
         response["steps"] = [{**s, "name": s["tool"]} for s in response["steps"]]
@@ -276,31 +282,41 @@ def as_message(session: Session, me: Actor, turn: Turn, *, recheck: bool = True)
             response["media"] = []
     if recheck and response.get("sources"):
         try:
-            active = {(s["id"], s["version"]) for s in published(session, me, turn.product_id, turn.message)}
+            # 即使上游错误地复用了版本号，也不能继续展示或播报已撤回的旧正文。
+            active = {(s["id"], s["version"], s["part"], s["text"])
+                      for s in split_articles(published(session, me, turn.product_id, turn.message))}
         except HTTPException:
             active = set()
-        if any((s["id"], s["version"]) not in active for s in response["sources"]):
-            response.update(sources=[], answer="原来源已更新或暂不可见，请重新咨询。")
+        if any((s["id"], s["version"], s.get("part", 0), s["text"]) not in active for s in response["sources"]):
+            response.update(sources=[], citations=[], answer_mode="handoff", answer="原来源已更新或暂不可见，请重新咨询。")
     return response
 
 
 @router.post("/chat")
 def chat(body: Chat, session: DB, me: User) -> dict:
     """以 Chat 请求、数据库和身份完成咨询，返回持久化答复，重复冲突、撤销或无权访问抛 HTTPException。"""
+    return run_chat(body, session, me)
+
+
+def run_chat(body: Chat, session: Session, me: Actor, voice_input: dict | None = None) -> dict:
+    """用 Chat、Session、Actor 和可选受信语音快照字典执行接待，返回持久化答复，状态竞争和越权抛 HTTPException。"""
     started = perf_counter()
     try:
-        turn = claim(session, me, body)
+        turn = claim(session, me, body, voice_input)
     except IntegrityError:
         session.rollback()
         if find_turn(session, me, body.request_id) is None:
             raise
-        turn = claim(session, me, body)
+        turn = claim(session, me, body, voice_input)
     if turn.status == "done":
         return as_message(session, me, turn)
     release = session.get(Release, me.shop_id)
     if not release:
         raise HTTPException(503, "请先初始化本店商品与提示版本")
     prompt = visible(session, me, Prompt, release.prompt_id)
+    if voice_input:
+        # 只供当前事务的受控语气识别，原声、转写原文和音频摘要不进入 JSON 观测。
+        turn.voice_observations = voice_input["observations"]
     result, metrics, wants_price, reason = consult(session, me, turn, prompt, body.media_id)
     session.commit()
     # 先锁会话再锁轮次，所有路径保持同一顺序。旧租约、取消、删除和切商品均禁止迟到结果写入。
@@ -357,6 +373,11 @@ def chat(body: Chat, session: DB, me: User) -> dict:
         result["ticket_id"] = key
         if "人工" not in result["answer"]:
             result["answer"] += " 未能核实的内容已转交人工。"
+    if voice_input:
+        metrics["voice"] = result["voice"] = voice_input["observations"]
+    result["answer_mode"] = metrics.get("answer_mode") if result["sources"] else ("handoff" if reason else "direct")
+    result["citations"] = [{"id": row["id"], "version": row["version"], "part": row.get("part", 0)}
+                           for row in result["sources"]]
     metrics["server_ms"] = round((perf_counter() - started) * 1000, 3)
     metrics["fallback"] = reason or None
     turn.result, turn.metrics = result, metrics
@@ -463,6 +484,7 @@ def prior_decision(session: Session, me: Actor, body: Confirmation) -> Decision 
 @router.post("/orders/confirm")
 def confirm(body: Confirmation, session: DB, me: User) -> dict:
     """用确认请求、数据库和本人身份复核定价后写入唯一意向，返回结果，越权、故障或切换商品抛 HTTPException。"""
+    check_catalog(session, me)
     prior = prior_decision(session, me, body)
     if prior:
         return decision_view(session, me, prior)
@@ -515,6 +537,7 @@ def confirm(body: Confirmation, session: DB, me: User) -> dict:
 @router.get("/orders")
 def orders(session: DB, me: User) -> dict:
     """按数据库和本人身份读取意向单列表，返回字典，数据库异常向上传递。"""
+    check_catalog(session, me)
     rows = session.scalars(select(Intent).where(Intent.shop_id == me.shop_id, Intent.owner == me.user_id)
                            .order_by(Intent.created_at.desc()).limit(100))
     return {"items": [fields(row, ORDER) for row in rows]}

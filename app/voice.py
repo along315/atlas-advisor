@@ -1,11 +1,17 @@
 """音频丢包对照、客户端观测及限时的兼容语音服务边界。"""
 
 import io
+import json
 import math
 import os
 import random
 import struct
+import subprocess
+import sys
 import wave
+from importlib.util import find_spec
+from pathlib import Path
+from threading import BoundedSemaphore
 from urllib.parse import urlsplit
 
 import httpx
@@ -196,52 +202,171 @@ def wav(pcm: bytes) -> bytes:
     return data.getvalue()
 
 
+# 限流按进程计算。原生模型异常退出不会杀死 Web 进程，超时也不会无限持有用户的计算槽。
+_slots = BoundedSemaphore(2)
+
+
+class Transcript(str):
+    """与既有文本转写兼容，只额外保留规范化语气及可验证的置信度，不暴露供应商原始字段。"""
+
+    emotion: str
+    confidence: float | None
+
+
+def speech_root() -> str:
+    """检查环境中的受托语音根地址，无参数，返回 URL 字符串，配置不安全时抛 HTTPException。"""
+    root = os.getenv("ADVISOR_SPEECH_BASE_URL", "").strip().rstrip("/")
+    try:
+        parts = urlsplit(root)
+        local = parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"}
+        if (not parts.hostname or parts.query or parts.fragment or parts.username is not None
+                or parts.password is not None or parts.port == 0 or not (parts.scheme == "https" or local)):
+            raise ValueError
+    except ValueError as exc:
+        raise HTTPException(503, "语音服务未配置或地址不安全，请切换文字") from exc
+    return root
+
+
+def backend(kind: str) -> str:
+    """按环节字符串 asr 或 tts 返回已配置的后端名称，权重缺失、依赖或远端地址异常抛 HTTPException。"""
+    directory = os.getenv(f"ADVISOR_{kind.upper()}_DIR")
+    if directory:
+        folder = Path(directory)
+        names = ("model.int8.onnx", "tokens.txt") if kind == "asr" else ("model.onnx", "tokens.txt", "lexicon.txt")
+        if (not folder.is_absolute() or not find_spec("sherpa_onnx") or not find_spec("numpy")
+                or not all((folder / name).is_file() for name in names)):
+            raise HTTPException(503, "本地语音依赖或权重不完整")
+        return "local"
+    speech_root()
+    return "http"
+
+
+def capabilities() -> dict:
+    """只检查进程配置与模型文件，无参数，返回能力字典，配置异常按不可用报告，不向外部发送探测。"""
+    channels = {}
+    for kind in ("asr", "tts"):
+        try:
+            channels[kind] = backend(kind)
+        except HTTPException:
+            channels[kind] = None
+    available = set(channels.values()) - {None}
+    return {"asr": bool(channels["asr"]), "tts": bool(channels["tts"]),
+            "mode": "mixed" if len(available) > 1 else next(iter(available), "disabled"),
+            "rtc": os.getenv("ADVISOR_RTC") == "1" and bool(channels["asr"]) and find_spec("aiortc") is not None,
+            "authorized": os.getenv("ADVISOR_AUTHORIZED_VOICE") == "1",
+            "sample_rate": 16000, "max_seconds": MAX_FRAMES * STEP // 1000}
+
+
+def local_infer(kind: str, payload: bytes) -> bytes:
+    """把识别或合成任务名 str 和输入 bytes 送受限子进程，返回结果字节，繁忙、超时或模型异常抛 HTTPException。"""
+    if not _slots.acquire(blocking=False):
+        raise HTTPException(429, "语音推理繁忙，请稍后重试")
+    try:
+        folder = os.environ["ADVISOR_ASR_DIR" if kind == "asr" else "ADVISOR_TTS_DIR"]
+        # 指令、工作程序和模型目录由部署控制，音频和正文只通过管道传递，不出现在进程参数与系统日志里。
+        timeout = os.getenv("ADVISOR_SPEECH_TIMEOUT", "25")
+        if not timeout.isdecimal() or len(timeout) > 3 or not 1 <= int(timeout) <= 120:
+            raise HTTPException(503, "语音超时配置无效")
+        output = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("speech_cpu.py")), kind, folder],
+            input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=int(timeout),
+            env={"OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1", "LANG": "C.UTF-8"})
+        return output.stdout
+    except (KeyError, OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(503, "本地语音模型执行失败或超时，请切换文字") from exc
+    finally:
+        _slots.release()
+
+
+class AudioTransport(httpx.HTTPTransport):
+    """限定上游字节数，拒绝压缩响应，防止在调用方检查大小之前读入过大波形。"""
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        """执行 httpx.Request 并返回有界 Response，非成功状态、压缩或超限抛 HTTPException，传输错误上抛。"""
+        response = super().handle_request(request)
+        try:
+            limit = 65536 if request.url.path.endswith("/transcriptions") else 4_000_000
+            if not response.is_success or response.headers.get("content-encoding", "identity") != "identity":
+                raise HTTPException(503, "语音服务响应异常，请切换文字")
+            content = bytearray()
+            for part in response.iter_raw():
+                if len(content) + len(part) > limit:
+                    raise HTTPException(503, "语音服务响应超限")
+                content.extend(part)
+            return httpx.Response(response.status_code, content=bytes(content))
+        finally:
+            response.close()
+
+
 def speech(path: str, **kwargs) -> httpx.Response:
     """用语音路径字符串和请求选项访问运营配置的兼容端点，返回 HTTP 响应，配置、网络或协议异常抛 HTTPException。"""
-    root = os.getenv("ADVISOR_SPEECH_BASE_URL", "").rstrip("/")
-    parts = urlsplit(root)
+    root = speech_root()
     key = os.getenv("ADVISOR_SPEECH_KEY")
-    if not parts.hostname or parts.query or parts.fragment or parts.username or not (
-        parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"})
-    ):
-        raise HTTPException(503, "语音未配置，请切换文字")
+    if not _slots.acquire(blocking=False):
+        raise HTTPException(429, "语音服务繁忙，请稍后重试")
     try:
-        with httpx.Client(timeout=httpx.Timeout(12, connect=3), trust_env=False, follow_redirects=False) as client:
-            response = client.post(root + "/audio/" + path, headers={"Authorization": "Bearer " + key} if key else {},
-                                   **kwargs)
+        headers = {"Accept-Encoding": "identity"}
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        with httpx.Client(timeout=httpx.Timeout(12, connect=3), trust_env=False, follow_redirects=False,
+                          transport=AudioTransport(trust_env=False)) as client:
+            response = client.post(root + "/audio/" + path, headers=headers, **kwargs)
             if not response.is_success or len(response.content) > 4_000_000:
                 raise HTTPException(503, "语音服务无法响应，请切换文字")
             return response
-    except httpx.HTTPError as exc:
-        raise HTTPException(503, "语音服务超时，请切换文字") from exc
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        raise HTTPException(503, "语音服务超时或配置异常，请切换文字") from exc
+    finally:
+        _slots.release()
 
 
 def transcribe(pcm: bytes) -> str:
-    """提交授权合成 PCM 字节获取识别文本，返回 str，过短、低置信度或协议异常抛 HTTPException。"""
+    """按本地或远端配置识别授权的 PCM 字节，返回带受控语气的 str，长度、置信度、非语言或协议异常抛 HTTPException。"""
     if not FRAME * 10 <= len(pcm) <= FRAME * MAX_FRAMES or len(pcm) % FRAME:
         raise HTTPException(422, "音频长度无效，请切换文字")
-    response = speech("transcriptions", files={"file": ("voice.wav", wav(pcm), "audio/wav")},
-                      data={"language": "zh", "model": os.getenv("ADVISOR_ASR_MODEL", "whisper-1")})
+    if backend("asr") == "local":
+        content = local_infer("asr", pcm)
+    else:
+        content = speech("transcriptions", files={"file": ("voice.wav", wav(pcm), "audio/wav")},
+                         data={"language": "zh", "model": os.getenv("ADVISOR_ASR_MODEL", "whisper-1")}).content
     try:
-        data = response.json()
-        text = data["text"]
-        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 1000 or not .65 <= float(data.get("confidence", 1)) <= 1:
+        data = json.loads(content)
+        text, confidence = data["text"], data.get("confidence")
+        event = str(data.get("event", "")).strip("<|>").lower()
+        if (not isinstance(text, str) or not 1 <= len(text.strip()) <= 1000 or event not in {"", "speech"}
+                or confidence is not None and (type(confidence) not in (int, float) or not .65 <= confidence <= 1)):
             raise ValueError
-        return text.strip()
-    except (KeyError, TypeError, ValueError) as exc:
+        output = Transcript(text.strip())
+        mood = str(data.get("emotion", "")).strip("<|>").lower()
+        output.emotion = mood if mood in {"neutral", "sad", "angry", "happy", "fearful"} else "unknown"
+        output.confidence = confidence
+        return output
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
         raise HTTPException(422, "语音识别不可靠，请切换文字") from exc
 
 
-def synthesize(text: str) -> bytes:
-    """合成核准顾问答复 str，返回可播放 WAV 字节，危险输入或错误格式抛 HTTPException。"""
+def synthesize(text: str, *, calm: bool = False) -> bytes:
+    """按核准文本 str 和安抚布尔位生成 WAV 字节，返回完整 PCM 波形，危险文本、超限或音频损坏抛 HTTPException。"""
     if not safe(text) or len(text) > 1500:
         raise HTTPException(422, "该答复不适合语音播报")
-    response = speech("speech", json={"model": os.getenv("ADVISOR_TTS_MODEL", "tts-1"),
-                      "voice": os.getenv("ADVISOR_VOICE", "alloy"), "input": text, "response_format": "wav"})
+    if backend("tts") == "local":
+        content = local_infer("calm" if calm else "tts", text.encode())
+    else:
+        content = speech("speech", json={"model": os.getenv("ADVISOR_TTS_MODEL", "tts-1"),
+                         "voice": os.getenv("ADVISOR_VOICE", "alloy"), "input": text,
+                         "response_format": "wav", "speed": .91 if calm else 1.0}).content
     try:
-        with wave.open(io.BytesIO(response.content), "rb") as stream:
-            if stream.getframerate() < 8000 or not stream.readframes(1):
-                raise wave.Error("空音频")
-    except (EOFError, wave.Error) as exc:
+        with wave.open(io.BytesIO(content), "rb") as stream:
+            rate, channels, total = stream.getframerate(), stream.getnchannels(), stream.getnframes()
+            if (not 8000 <= rate <= 48000 or channels not in (1, 2) or not 0 < total <= rate * 60
+                    or stream.getsampwidth() != 2 or len(stream.readframes(total)) != total * channels * 2):
+                raise wave.Error("音频时长、格式或帧数异常")
+            # 重封装去掉上游可能附带的元数据和尾部内容。
+            stream.rewind()
+            pcm = stream.readframes(total)
+        clean = io.BytesIO()
+        with wave.open(clean, "wb") as output:
+            output.setparams((channels, 2, rate, 0, "NONE", ""))
+            output.writeframes(pcm)
+        return clean.getvalue()
+    except (EOFError, wave.Error, ValueError, struct.error, OverflowError) as exc:
         raise HTTPException(503, "语音服务返回了无效音频") from exc
-    return response.content
